@@ -1,18 +1,27 @@
-# Альфа-Копия (Alpha Kopia)
+# AlphaCopy
 
-Локальная история буфера обмена для macOS, с текстом и PNG/JPEG/TIFF. Откройте список из строки меню или через ⌃⌥V. Выберите строку, затем нажмите ⌘V. В меню можно удалить одну запись, очистить историю, поставить запись на паузу и настроить число видимых строк. Настройка меняет отображение, не размер истории.
+A small, local-first clipboard history utility for macOS. AlphaCopy lives in the menu bar and keeps recently copied text and images available without cloud sync or telemetry. The app interface is currently in Russian.
 
-## Приватность
+## Features
 
-- Нет сети, телеметрии, автоматического обновления, облачной синхронизации, доступа к Accessibility или мониторинга клавиатуры. Сочетание регистрируется через системный API для одной комбинации. macOS может отдельно попросить разрешение на чтение буфера.
-- Лимит истории: 30 позиций и 32 МиБ полезных данных; при заполнении вытесняются старые. Запись сериализуется локальной блокировкой: два экземпляра не могут одновременно изменить один контейнер; устаревший экземпляр обязан перечитать хранилище. Ограничения на один текст/картинку: 64 КиБ и 8 МиБ. История сохраняется внутри контейнера App Sandbox в зашифрованном виде AES-256-GCM; отдельный 256-битный ключ хранится в локальном несинхронизируемом Keychain. В настройках только число видимых строк и флаг ручной паузы. Пауза вручную переживает перезапуск, защитная пауза на сон не изменяет настройку. Зашифрованный файл сохраняется при выходе, но доступ к нему после обновления зависит от доступности ключа и идентичности подписи.
-- При событиях сна и переключения сеанса сбор приостанавливается, а меню не показывает записи до ручного продолжения. Обычная блокировка зависит также от недокументированного сигнала macOS. Не полагайтесь на это как на средство защиты секретов. Секреты, не маркированные источником, могут попасть в буфер как обычный текст; ставьте запись на паузу заранее.
-- Очистка и удаление строки действуют только на эту историю, не на системный буфер, Spotlight, Handoff, резервные копии или другие приложения. Картинка возвращается в буфер с исходными байтами выбранного формата, в том числе с её метаданными.
-- Приложение не обещает безопасного стирания RAM/swap, защиты от вредоносного процесса или восстановления без доступного ключа. При отказе Keychain, повреждении или подмене файла запись останавливается; приложение не переключается на открытый текст. Приватные данные на реальном буфере не нужны для тестов.
+- Open the history from the menu bar or press `Control + Option + V`. Select an item, then paste with `Command + V` in the destination app.
+- Preview images and pin up to five frequently used entries. With the menu open, use the displayed number shortcuts for pinned entries.
+- Keep up to 30 entries within a 32 MiB history budget, with manual pause, individual deletion, clear history and a configurable number of visible rows.
+- Support text (up to 64 KiB) and validated single-frame PNG, JPEG, TIFF, HEIC and WebP image representations. Image previews are bounded; embedded images are restored in their original representation.
+- Choose encrypted local history or a session-only, in-memory history. In memory mode, supported single image files explicitly copied from Finder can be previewed and restored as file references, provided the original file is still accessible and unchanged. Unsupported, remote, symlinked and unavailable files are skipped; this is not a general file manager.
 
-## Сборка
+## Privacy and limitations
 
-Нужны macOS 14+ и Apple Command Line Tools или Xcode. Запустите:
+- No network access, telemetry, automatic update service, cloud sync, Accessibility or keyboard-monitoring permissions. The one global shortcut uses the macOS hotkey API. macOS may independently request clipboard access.
+- Encrypted history uses AES-256-GCM in the App Sandbox with a local, non-syncing 256-bit Keychain key. The encrypted mode supports images up to 8 MiB each; the memory mode supports images up to the total 32 MiB budget. Pins count toward the same limits. File references are never persisted.
+- Session-only history and pins disappear when the app exits. It is not a promise of secure RAM or swap erasure. Switching to memory mode is not a guarantee of erasing a previously encrypted vault.
+- History is hidden and recording suspended on sleep, display sleep, lock or inactive sessions; recovery requires active-session evidence. Manual pause remains in effect. Some lock indicators are undocumented macOS behavior, so do not rely on the app as a security boundary.
+- Clipboard items marked by their source as sensitive or transient are skipped. Unmarked secrets can still appear as ordinary clipboard text; pause recording before copying anything confidential.
+- Deletion affects AlphaCopy's history only, not the system clipboard, backups, another app or the original Finder file. Access to an encrypted vault after replacing an ad hoc build can depend on the signing identity and Keychain availability. If access fails, do not delete the original vault to resolve it.
+
+## Build from source
+
+Requirements: macOS 14 or later and Apple Command Line Tools or Xcode. No third-party dependencies.
 
 ```sh
 bash ./build-local.sh
@@ -20,8 +29,10 @@ bash ./build-local.sh
 bash ./verify-package.sh
 ```
 
-Получится `build.noindex/AlphaClipboard.app` для архитектуры текущего Mac (не universal). Подпись ad hoc предназначена для локальной сборки. Готовый публичный бинарник потребует Developer ID, notarization и проверки Gatekeeper. Не отключайте защиты macOS. Фикстуры не читают общий буфер.
+The local build is `build.noindex/AlphaClipboard.app` for the current Mac architecture and is ad hoc signed. The included checks use synthetic data, not the general clipboard. A distributable binary requires Developer ID signing, notarization and Gatekeeper verification; do not disable macOS protections.
 
-Чтобы использовать автозапуск, добавьте приложение через «Системные настройки → Основные → Объекты входа и расширения» или выберите «Запускать при входе» в меню. Для обновления сначала выйдите из приложения, сохраните старую сборку, замените её на новую в той же папке с тем же bundle ID и перепроверьте статус автозапуска. На сборках ad hoc доступ к прежнему ключу после замены бинарника не гарантируется. Если ключ недоступен, не удаляйте существующий шифрованный файл; сначала проверьте доступ ко Связке ключей. Публичный бинарный релиз требует отдельной проверки подписанного приложения, повторного запуска и безопасного обновления.
+To enable launch at login, use the app's menu or System Settings → General → Login Items & Extensions. To replace a local build, quit the app first, retain the previous build and use the same bundle identifier and signing identity. Recheck login items, Keychain access and history before removing your backup.
 
-Код написан для этого проекта без внешних зависимостей. Иконка сгенерирована для проекта. Лицензия MIT.
+## License
+
+MIT. The original source and icon are part of this project.

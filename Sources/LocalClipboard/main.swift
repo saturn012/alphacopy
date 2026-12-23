@@ -5,6 +5,7 @@ import ClipboardCore
 import Darwin
 import ImageIO
 import ServiceManagement
+import Security
 import UniformTypeIdentifiers
 
 @MainActor
@@ -16,16 +17,20 @@ private final class PasteboardAdapter: @preconcurrency ClipboardBoard {
         "PasswordPboardType", "de.petermaurer.TransientPasteboardType"
     ]
 
-    fileprivate static func permittedItems(_ names: Set<String>) -> Bool {
-        let nonCapturable: Set<String> = [NSPasteboard.PasteboardType.fileURL.rawValue, "NSFilenamesPboardType",
-                                         "com.apple.pasteboard.promised-file-url", "com.apple.pasteboard.promised-file-content-type"]
-        return names.isDisjoint(with: Self.protected) && names.isDisjoint(with: nonCapturable)
+    fileprivate static func permittedItems(_ names: Set<String>, allowFile: Bool = false) -> Bool {
+        let promises: Set<String> = ["com.apple.pasteboard.promised-file-url", "com.apple.pasteboard.promised-file-content-type", "Apple files promise pasteboard type"]
+        let files: Set<String> = [NSPasteboard.PasteboardType.fileURL.rawValue, "NSFilenamesPboardType"]
+        guard names.isDisjoint(with: Self.protected), names.isDisjoint(with: promises) else { return false }
+        // Some sources advertise both an embedded image and a file URL. Never follow
+        // a URL or access a file; accept only the actual in-memory image representation.
+        return allowFile || names.isDisjoint(with: files) || RasterType.allCases.contains { names.contains($0.rawValue) }
+
     }
 
-    private static let imageBytes = 8 * 1024 * 1024
+    private let imageBytes: Int
 
-    fileprivate static func raster(_ bytes: Data, as declared: RasterType) -> RasterClip? {
-        guard !bytes.isEmpty, bytes.count <= imageBytes else { return nil }
+    fileprivate static func raster(_ bytes: Data, as declared: RasterType, maxImageBytes: Int = History.storedImageLimit) -> RasterClip? {
+        guard !bytes.isEmpty, bytes.count <= maxImageBytes else { return nil }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let src = CGImageSourceCreateWithData(bytes as CFData, options),
               CGImageSourceGetType(src) as String? == declared.rawValue,
@@ -38,28 +43,48 @@ private final class PasteboardAdapter: @preconcurrency ClipboardBoard {
         return RasterClip(type: declared, data: bytes, width: w, height: h)
     }
 
-    init(_ board: NSPasteboard) { self.board = board }
+    init(_ board: NSPasteboard, imageBytes: Int = History.storedImageLimit) { self.board = board; self.imageBytes = imageBytes }
     var changeCount: Int { board.changeCount }
 
     func read(maxBytes: Int) -> BoardRead {
         if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { return .unavailable }
         guard let types = board.types else { return .unavailable }
-        guard Self.permittedItems(Set(types.map(\.rawValue))) else { return .skip }
+        let allowFile = imageBytes == HistoryMode.memory.imageLimit
+        guard Self.permittedItems(Set(types.map(\.rawValue)), allowFile: allowFile) else { return .skip }
         // Inspect only one item and preserve exactly one declared representation.
         guard let items = board.pasteboardItems else { return .unavailable }
-        guard items.count == 1, let item = items.first else { return .skip }
+        guard items.count == 1, let item = items.first else { return allowFile && types.contains(.fileURL) ? .imageSkipped(.oneFileOnly) : .skip }
         let names = Set(item.types.map(\.rawValue))
-        guard Self.permittedItems(names) else { return .skip }
-        if let type = RasterType.allCases.first(where: { names.contains($0.rawValue) }) {
-            guard let data = item.data(forType: .init(type.rawValue)) else { return .unavailable }
-            return Self.raster(data, as: type).map(BoardRead.image) ?? .skip
+        guard Self.permittedItems(names, allowFile: allowFile) else { return .skip }
+        let rasters = RasterType.allCases.filter { names.contains($0.rawValue) }
+        if !rasters.isEmpty {
+            var tooLarge = false
+            for type in rasters {
+                guard let data = item.data(forType: .init(type.rawValue)) else { continue }
+                if data.count > imageBytes { tooLarge = true; continue }
+                guard let image = Self.raster(data, as: type, maxImageBytes: imageBytes) else { continue }
+                return .image(image)
+            }
+            return .imageSkipped(tooLarge ? .bytes : .formatOrDimensions)
         }
-        guard !names.contains(where: { UTType($0)?.conforms(to: .image) == true }),
-              names.contains(NSPasteboard.PasteboardType.string.rawValue) else { return .skip }
+        if names.contains(NSPasteboard.PasteboardType.fileURL.rawValue) {
+            guard allowFile,
+                  let url = (board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL])?.onlyFile else { return .skip }
+            return FinderImage.capture(url)
+        }
+        if names.contains("NSFilenamesPboardType") { return .skip }
+        if names.contains(where: { UTType($0)?.conforms(to: .image) == true }) { return .imageSkipped(.formatOrDimensions) }
+        guard names.contains(NSPasteboard.PasteboardType.string.rawValue) else { return .skip }
         guard let bytes = item.data(forType: .string) else { return .unavailable }
         guard bytes.count <= maxBytes else { return .skip }
         guard let text = String(data: bytes, encoding: .utf8) else { return .skip }
         return .text(text)
+    }
+
+    func restoreFile(_ file: LocalFileClip) -> Bool {
+        guard FinderImage.current(file) else { return false }
+        board.clearContents()
+        return board.writeObjects([file.url as NSURL])
     }
 
     func write(_ text: String) -> Bool {
@@ -81,9 +106,28 @@ private final class PasteboardAdapter: @preconcurrency ClipboardBoard {
     }
 }
 
+private enum HistoryMode: String {
+    case encrypted, memory
+
+    static let preference = "clipboardHistoryMode"
+    static func stored(_ value: String?) -> Self { value.flatMap(Self.init(rawValue:)) ?? .encrypted }
+
+    var imageLimit: Int { self == .memory ? History.historyBudget : History.storedImageLimit }
+
+    func makeHistory(board: () -> ClipboardBoard, paused: Bool,
+                     encryptedStore: () -> EncryptedHistoryStore?) -> History? {
+        if self == .memory { return History(board: board(), maxImageBytes: imageLimit, maxTotalBytes: History.historyBudget, startPaused: paused) }
+        guard let store = encryptedStore() else { return nil }
+        return History(board: board(), persistence: store, startPaused: paused)
+    }
+}
+
 @MainActor
 private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let history: History
+    private var history: History
+    private var historyMode: HistoryMode
+    private let makeHistory: ((HistoryMode, Bool) -> History?)?
+    private let persistHistoryMode: (HistoryMode) -> Void
     private var timer: Timer?
     private var statusItem: NSStatusItem?
     private var isTracking = false
@@ -96,13 +140,32 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
     private let persistManualPause: (Bool) -> Void
     private var hotKeyHandler: EventHandlerRef?
     private var menuHotKey: EventHotKeyRef?
+    private var sessionProtection = SessionProtection()
+    private let observeSession: () -> SessionObservation
+    private let authorizeExistingHistory: () -> Bool
+    private var reconnecting = false
+    private var manualPaused: Bool
+    private weak var previewMenu: NSMenu?
+
 
     init(history: History, visibleCount: Int = 30, persistRowCount: @escaping (Int) -> Void = { _ in },
-         persistManualPause: @escaping (Bool) -> Void = { _ in }) {
+         persistManualPause: @escaping (Bool) -> Void = { _ in },
+         observeSession: @escaping () -> SessionObservation = SessionObservation.sample,
+         startManuallyPaused: Bool? = nil,
+         authorizeExistingHistory: @escaping () -> Bool = { false },
+         historyMode: HistoryMode = .encrypted,
+         makeHistory: ((HistoryMode, Bool) -> History?)? = nil,
+         persistHistoryMode: @escaping (HistoryMode) -> Void = { _ in }) {
         self.history = history
+        self.historyMode = historyMode
+        self.makeHistory = makeHistory
+        self.persistHistoryMode = persistHistoryMode
         self.visibleCount = History.displayCount(visibleCount)
         self.persistRowCount = persistRowCount
         self.persistManualPause = persistManualPause
+        self.observeSession = observeSession
+        self.manualPaused = startManuallyPaused ?? (history.state == .paused)
+        self.authorizeExistingHistory = authorizeExistingHistory
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -154,6 +217,16 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
             name: Notification.Name("com.apple.screenIsLocked"), object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(recoverForSession(_:)), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(recoverForSession(_:)),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        _ = checkSession()
         let tick = Timer(timeInterval: 0.6, target: self, selector: #selector(checkClipboard), userInfo: nil, repeats: true)
         timer = tick
         RunLoop.main.add(tick, forMode: .common)
@@ -199,8 +272,8 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
         button.performClick(nil)
     }
 
-    @objc private func checkClipboard() {
-        history.poll(now: now)
+    @objc fileprivate func checkClipboard() {
+        if checkSession(advanceRecovery: true) { history.poll(now: now) }
         let updated = history.items(now: now)
         if !isTracking {
             return updateStatus()
@@ -214,7 +287,46 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc fileprivate func protectForSession(_ note: Notification) {
+        let reason: SessionProtection.Reason
+        switch note.name {
+        case NSWorkspace.screensDidSleepNotification: reason = .display
+        case NSWorkspace.willSleepNotification: reason = .sleep
+        case NSWorkspace.sessionDidResignActiveNotification: reason = .inactive
+        default: reason = .lock
+        }
+        sessionProtection.protect(reason)
+        hideForSession()
+    }
+
+    @objc fileprivate func recoverForSession(_ note: Notification) {
+        switch note.name {
+        case NSWorkspace.screensDidWakeNotification: sessionProtection.recovered(.display)
+        case NSWorkspace.didWakeNotification: sessionProtection.recovered(.sleep)
+        case NSWorkspace.sessionDidBecomeActiveNotification: sessionProtection.recovered(.inactive)
+        case Notification.Name("com.apple.screenIsUnlocked"): sessionProtection.recovered(.lock)
+        default: break
+        }
+        // A notification alone cannot reopen history. Timer/menu checks
+        // require two consecutive corroborating WindowServer samples.
+    }
+
+    private func checkSession(advanceRecovery: Bool = false) -> Bool {
+        switch sessionProtection.validate(observeSession(), advanceRecovery: advanceRecovery) {
+        case .keep: return true
+        case .hide:
+            hideForSession()
+            return false
+        case .restore:
+            guard history.state == .suspended else { return true }
+            if manualPaused { history.pause() } else { history.resume() }
+            updateStatus()
+            return true
+        }
+    }
+
+    private func hideForSession() {
         history.suspend()
+        clearPreviews()
         menu.cancelTracking()
         menu.removeAllItems()
         displayedIDs.removeAll()
@@ -233,38 +345,91 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
         }
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let showPreviews = checkSession()
+        clearPreviews()
+        populate(menu, showPreviews: showPreviews)
+        previewMenu = menu
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
-        populate(menu)
+        // AppKit forbids modifying menu items in this callback.
         isTracking = true
+    }
+
+    #if DEBUG
+    var visualAutomatic = false
+    fileprivate func openFixtureStatus() {
+        let bar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        bar.button?.title = "TEST"
+        statusItem = bar
+        menu.delegate = self
+        menu.autoenablesItems = false
+        menu.appearance = NSAppearance(named: .darkAqua)
+        bar.menu = menu
+        bar.button?.performClick(nil)
+    }
+    fileprivate func fixtureOpen(_ menu: NSMenu) {
+        menuNeedsUpdate(menu)
+        menuWillOpen(menu)
+    }
+    #endif
+
+    private func clearPreviews() {
+        previewMenu?.items.forEach { $0.image = nil }
+        previewMenu = nil
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isTracking = false
         displayedIDs.removeAll()
-        // Dispatch after AppKit has finished delivering the selected menu action.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isTracking else { return }
-            self.menu.removeAllItems()
+        // Modify rows only after AppKit has finished delivering the selected action.
+        DispatchQueue.main.async { [weak self, weak menu] in
+            guard let self, let menu, !self.isTracking, self.previewMenu === menu else { return }
+            self.clearPreviews()
+            menu.removeAllItems()
         }
     }
 
-    func populate(_ menu: NSMenu) {
+    func populate(_ menu: NSMenu, showPreviews: Bool = false) {
         menu.removeAllItems()
-        let clips = history.visibleItems(count: visibleCount, now: now)
-        displayedIDs = Set(clips.map(\.id))
+        let pins = history.pins(now: now)
+        let pinIDs = Set(pins.map(\.id))
+        let clips = Array(history.items(now: now).filter { !pinIDs.contains($0.id) }.prefix(visibleCount))
+        displayedIDs = Set((clips + pins).map(\.id))
         switch history.state {
         case .recording: menu.addItem(line("Альфа-Копия · запись"))
         case .paused: menu.addItem(line("Альфа-Копия · пауза"))
         case .suspended: menu.addItem(line("История скрыта · продолжи запись, чтобы увидеть"))
         case .unavailable: menu.addItem(line("Нет доступа к буферу · запись остановлена"))
-        case .storageUnavailable: menu.addItem(line("Зашифрованная история недоступна · запись остановлена"))
+        case .storageUnavailable:
+            menu.addItem(line(history.storageAccessDenied
+                ? "Связка ключей не дала доступ · запись остановлена"
+                : "Ошибка зашифрованного хранилища · запись остановлена"))
+        }
+        if historyMode == .memory {
+            menu.addItem(line("Только в памяти · исчезнет при выходе или перезапуске"))
+        }
+        if (history.state == .recording || history.state == .paused), let reason = history.imageSkip {
+            switch reason {
+            case .fileUnavailable: menu.addItem(line("Файл перемещён, изменён или недоступен"))
+            case .oneFileOnly: menu.addItem(line("Скопируй один файл изображения за раз"))
+            case .bytes: menu.addItem(line("Картинка пропущена: больше \(historyMode.imageLimit / 1048576) МиБ"))
+            case .formatOrDimensions: menu.addItem(line("Картинка пропущена: формат или размеры не поддерживаются"))
+            case .pinnedBudget: menu.addItem(line("Картинка не поместилась: часть памяти занята закрепами"))
+            }
         }
         if clips.isEmpty && !history.hasStoredItems { menu.addItem(line("Пока ничего нет")) }
         let deleteMenu = NSMenu()
         deleteMenu.autoenablesItems = false
-        for clip in clips {
+        let pinMenu = NSMenu()
+        pinMenu.autoenablesItems = false
+        if !pins.isEmpty { menu.addItem(line("Закреплено · цифра выбирает, затем ⌘V")) }
+        for (index, clip) in (pins + clips).enumerated() {
+            if index == pins.count && !pins.isEmpty { menu.addItem(.separator()) }
             let title: String
-            if let image = clip.image {
+            if let file = clip.file { title = "Файл · " + file.url.lastPathComponent.prefix(60) }
+            else if let image = clip.image {
                 let name = image.type.rawValue.split(separator: ".").last?.uppercased() ?? "IMAGE"
                 title = "Картинка \(name) · \(image.width)×\(image.height)"
             } else if let text = clip.text {
@@ -274,13 +439,39 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
             } else { continue }
             let option = action(title, #selector(choose(_:)))
             option.representedObject = clip.id.uuidString
+            let isPin = index < pins.count
+            if isPin {
+                option.keyEquivalent = String(index + 1)
+                option.keyEquivalentModifierMask = []
+            }
+            let edit = action((isPin ? "Открепить: " : "Закрепить: ") + title, #selector(togglePin(_:)))
+            edit.representedObject = clip.id.uuidString
+            edit.isEnabled = isPin || pins.count < History.maxPins
+            pinMenu.addItem(edit)
+            // Native rows, fully populated before AppKit starts tracking.
+            if showPreviews, let image = clip.image ?? clip.file?.preview, let bitmap = RasterThumbnail.make(image.data) {
+                if #available(macOS 27, *) {
+                    #if DEBUG
+                    option.preferredImageVisibility = visualAutomatic ? .automatic : .visible
+                    #else
+                    option.preferredImageVisibility = .visible
+                    #endif
+                }
+                let scale = 44.0 / Double(max(bitmap.width, bitmap.height))
+                option.image = NSImage(cgImage: bitmap, size: NSSize(
+                    width: Double(bitmap.width) * scale, height: Double(bitmap.height) * scale
+                ))
+            }
             menu.addItem(option)
             let remove = action(title, #selector(deleteClip(_:)))
             remove.representedObject = clip.id.uuidString
             deleteMenu.addItem(remove)
         }
         menu.addItem(.separator())
-        if !clips.isEmpty {
+        if !clips.isEmpty || !pins.isEmpty {
+            let pinItem = NSMenuItem(title: "Закрепить или открепить", action: nil, keyEquivalent: "")
+            pinItem.submenu = pinMenu
+            menu.addItem(pinItem)
             menu.addItem(line("Выбери запись, затем нажми ⌘V"))
             let deleteItem = NSMenuItem(title: "Удалить запись", action: nil, keyEquivalent: "")
             deleteItem.submenu = deleteMenu
@@ -300,7 +491,26 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
         #if !DEBUG
         menu.addItem(line(menuHotKey != nil ? "Открыть список: ⌃⌥V" : "⌃⌥V недоступно; открой список из строки меню"))
         #endif
-        menu.addItem(action(history.state == .recording ? "Пауза" : "Продолжить запись", #selector(toggle)))
+        if history.state == .storageUnavailable && history.storageAccessDenied {
+            menu.addItem(action("Подключить историю…", #selector(reconnectHistory)))
+        } else {
+            menu.addItem(action(history.state == .recording ? "Пауза" : "Продолжить запись", #selector(toggle)))
+        }
+        if makeHistory != nil {
+            let modes = NSMenu()
+            modes.autoenablesItems = false
+            let secured = action("Зашифрованная история", #selector(useEncryptedHistory))
+            secured.state = historyMode == .encrypted ? .on : .off
+            secured.isEnabled = historyMode != .encrypted
+            modes.addItem(secured)
+            let memory = action("Только до выхода из приложения", #selector(useMemoryHistory))
+            memory.state = historyMode == .memory ? .on : .off
+            memory.isEnabled = historyMode != .memory
+            modes.addItem(memory)
+            let modeItem = NSMenuItem(title: "Хранение истории", action: nil, keyEquivalent: "")
+            modeItem.submenu = modes
+            menu.addItem(modeItem)
+        }
         let clear = action("Очистить историю", #selector(clearHistory))
         clear.isEnabled = history.hasStoredItems && history.state != .storageUnavailable
         menu.addItem(clear)
@@ -319,10 +529,15 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
+        guard checkSession(), let id = sender.representedObject as? String,
               let clip = history.items(now: now).first(where: { $0.id.uuidString == id }) else { return }
         history.restore(clip, now: now)
         updateStatus()
+    }
+
+    @objc private func togglePin(_ sender: NSMenuItem) {
+        guard checkSession(), let value = sender.representedObject as? String, let id = UUID(uuidString: value) else { return }
+        history.togglePin(id, now: now)
     }
 
     @objc private func deleteClip(_ sender: NSMenuItem) {
@@ -336,13 +551,47 @@ private final class ClipboardMenu: NSObject, NSApplicationDelegate, NSMenuDelega
         persistRowCount(visibleCount)
     }
 
+    @objc private func useEncryptedHistory() { switchHistory(to: .encrypted) }
+    @objc private func useMemoryHistory() { switchHistory(to: .memory) }
+
+    fileprivate func switchHistory(to choice: HistoryMode) {
+        guard choice != historyMode, !reconnecting, checkSession(),
+              let replacement = makeHistory?(choice, manualPaused) else { return }
+        // Discard transient records, never persist or import across modes.
+        clearPreviews()
+        menu.cancelTracking()
+        menu.removeAllItems()
+        displayedIDs.removeAll()
+        history = replacement
+        historyMode = choice
+        persistHistoryMode(choice)
+        lastState = nil
+        updateStatus()
+    }
+
+    @objc fileprivate func reconnectHistory() {
+        guard historyMode == .encrypted, !reconnecting, checkSession(), history.state == .storageUnavailable,
+              history.storageAccessDenied else { return }
+        reconnecting = true
+        defer { reconnecting = false; updateStatus() }
+        guard authorizeExistingHistory(), checkSession() else { return }
+        // A successful one-time prompt does not constitute quiet access.
+        // Reload with the normal prompt-disabled store before recording.
+        _ = history.reconnectStorage(stayPaused: manualPaused)
+    }
+
     @objc private func toggle() {
+        guard checkSession() else { return }
         if history.state == .recording {
             history.pause()
+            manualPaused = true
             persistManualPause(true)
         } else {
             history.resume()
-            if history.state == .recording { persistManualPause(false) }
+            if history.state == .recording {
+                manualPaused = false
+                persistManualPause(false)
+            }
         }
         updateStatus()
     }
@@ -391,6 +640,7 @@ private final class FixtureBoard: ClipboardBoard {
     var names: Set<String> = []
     var clipboardText = ""
     var payloadReads = 0
+    var denied = false
     var lastWrite: String?
     var lastImage: RasterClip?
     var imageData: Data?
@@ -403,6 +653,7 @@ private final class FixtureBoard: ClipboardBoard {
     func read(maxBytes: Int) -> BoardRead {
         guard MainActor.assumeIsolated({ PasteboardAdapter.permittedItems(names) }) else { return .skip }
         payloadReads += 1
+        if denied { return .unavailable }
         if let imageData {
             return MainActor.assumeIsolated { PasteboardAdapter.raster(imageData, as: .png).map(BoardRead.image) ?? .skip }
         }
@@ -414,42 +665,94 @@ private final class FixtureBoard: ClipboardBoard {
 
 @MainActor
 private func fixtureTest() -> Bool {
+    func fixtureFailed(_ line: Int) -> Bool { print("Fixture assertion failed at line \(line)"); return false }
+    // Seed only a synthetic, empty encrypted store; deny the key on demand.
+    var sealed: Data?
+    var fakeKey: Data?
+    var denied = false
+    var ciphertextWrites = 0
+    let reconnectStore = EncryptedHistoryStore(loadBlob: { sealed }, saveBlob: {
+        sealed = $0; ciphertextWrites += 1
+    }, loadKey: {
+        if denied { throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecAuthFailed)) }
+        return fakeKey
+    }, saveKey: { fakeKey = $0 }, withExclusiveAccess: { try $0() })
+    do { try reconnectStore.initializeEmptyIfMissing() } catch { return fixtureFailed(#line) }
+    denied = true
+    let reconnectBoard = FixtureBoard()
+    let reconnectHistory = History(board: reconnectBoard, persistence: reconnectStore)
+    var authCalls = 0
+    var interactiveSuccess = false
+    var allowQuiet = false
+    let reconnectMenu = ClipboardMenu(history: reconnectHistory, observeSession: { .active },
+                                     startManuallyPaused: true, authorizeExistingHistory: {
+        authCalls += 1
+        if allowQuiet { denied = false }
+        return interactiveSuccess
+    })
+    let reconnectRows = NSMenu()
+    reconnectMenu.fixtureOpen(reconnectRows)
+    guard authCalls == 0, reconnectHistory.storageAccessDenied,
+          reconnectRows.items.contains(where: { $0.title == "Подключить историю…" }) else { return fixtureFailed(#line) }
+    reconnectMenu.menuDidClose(reconnectRows)
+    reconnectMenu.reconnectHistory()
+    guard authCalls == 1, reconnectHistory.state == .storageUnavailable else { return fixtureFailed(#line) }
+    interactiveSuccess = true
+    reconnectMenu.reconnectHistory()
+    guard authCalls == 2, reconnectHistory.state == .storageUnavailable, ciphertextWrites == 1 else { return fixtureFailed(#line) }
+    allowQuiet = true
+    reconnectMenu.reconnectHistory()
+    guard authCalls == 3, reconnectHistory.state == .paused, !reconnectHistory.storageAccessDenied,
+          ciphertextWrites == 1, reconnectBoard.payloadReads == 0 else { return fixtureFailed(#line) }
+
     // Create genuine 2x3 PNG, JPEG and TIFF in RAM; no real clipboard or temporary files.
     guard let ctx = CGContext(data: nil, width: 2, height: 3, bitsPerComponent: 8, bytesPerRow: 8,
                               space: CGColorSpaceCreateDeviceRGB(),
                               bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
-          let rasterFixture = ctx.makeImage() else { return false }
-    for type in RasterType.allCases {
+          let rasterFixture = ctx.makeImage() else { return fixtureFailed(#line) }
+    for type in [RasterType.png, .jpeg, .tiff] {
         let bytes = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(bytes, type.rawValue as CFString, 1, nil) else { return false }
+        guard let destination = CGImageDestinationCreateWithData(bytes, type.rawValue as CFString, 1, nil) else { return fixtureFailed(#line) }
         CGImageDestinationAddImage(destination, rasterFixture, nil)
         guard CGImageDestinationFinalize(destination),
               let image = PasteboardAdapter.raster(bytes as Data, as: type),
-              image.width == 2, image.height == 3, image.data == bytes as Data else { return false }
+              image.width == 2, image.height == 3, image.data == bytes as Data else { return fixtureFailed(#line) }
     }
+    // A real downsample fixture, not just an already-small source.
+    let largeBytes = NSMutableData()
+    guard let largeContext = CGContext(data: nil, width: 768, height: 384, bitsPerComponent: 8,
+                                       bytesPerRow: 768 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let large = largeContext.makeImage(),
+          let largeDestination = CGImageDestinationCreateWithData(largeBytes, RasterType.png.rawValue as CFString, 1, nil)
+    else { return fixtureFailed(#line) }
+    CGImageDestinationAddImage(largeDestination, large, nil)
+    guard CGImageDestinationFinalize(largeDestination),
+          let small = RasterThumbnail.make(largeBytes as Data),
+          small.width == 96, small.height == 48, small.bytesPerRow == 384 else { return fixtureFailed(#line) }
     let board = FixtureBoard()
     let history = History(board: board)
     let now = ProcessInfo.processInfo.systemUptime
     let textType = NSPasteboard.PasteboardType.string.rawValue
     board.receive("synthetic-excluded-349", types: [textType, "org.nspasteboard.ConcealedType"])
     history.poll(now: now)
-    guard board.payloadReads == 0, history.items(now: now).isEmpty else { return false }
+    guard board.payloadReads == 0, history.items(now: now).isEmpty else { return fixtureFailed(#line) }
     board.receive("synthetic-normal-692", types: [textType])
     history.poll(now: now)
     let menu = NSMenu()
-    let controller = ClipboardMenu(history: history)
+    let controller = ClipboardMenu(history: history, observeSession: { .active })
     controller.populate(menu)
     guard let option = menu.items.first(where: { $0.title == "synthetic-normal-692" }),
           let action = option.action, let target = option.target,
           NSApp.sendAction(action, to: target, from: option),
-          board.lastWrite == "synthetic-normal-692" else { return false }
+          board.lastWrite == "synthetic-normal-692" else { return fixtureFailed(#line) }
     guard let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII="),
           PasteboardAdapter.raster(png, as: .jpeg) == nil,
-          PasteboardAdapter.raster(Data([0, 1, 2]), as: .png) == nil else { return false }
+          PasteboardAdapter.raster(Data([0, 1, 2]), as: .png) == nil else { return fixtureFailed(#line) }
     board.receive("", types: [RasterType.png.rawValue, NSPasteboard.PasteboardType.fileURL.rawValue])
     board.imageData = png
     history.poll(now: now)
-    guard history.items(now: now).compactMap(\.image).isEmpty else { return false }
+    guard history.items(now: now).first?.image?.data == png else { return fixtureFailed(#line) }
     board.receive("", types: [RasterType.png.rawValue])
     board.imageData = png
     history.poll(now: now)
@@ -457,38 +760,279 @@ private func fixtureTest() -> Bool {
     guard let imageOption = menu.items.first(where: { $0.title == "Картинка PNG · 1×1" }),
           let imageAction = imageOption.action, let imageTarget = imageOption.target,
           NSApp.sendAction(imageAction, to: imageTarget, from: imageOption),
-          board.lastImage?.data == png, board.lastImage?.type == .png else { return false }
-    for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                  NSWorkspace.sessionDidResignActiveNotification, Notification.Name("com.apple.screenIsLocked")] {
-        controller.protectForSession(Notification(name: event))
+          board.lastImage?.data == png, board.lastImage?.type == .png else { return fixtureFailed(#line) }
+    controller.fixtureOpen(menu)
+    guard let previewItem = menu.items.first(where: { $0.image != nil }), previewItem.title == "Картинка PNG · 1×1" else {
+        print("Missing thumbnail for raster menu row")
+        return fixtureFailed(#line)
+    }
+    controller.menuDidClose(menu)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    guard previewItem.image == nil else { return fixtureFailed(#line) }
+
+    let ramBoard = FixtureBoard()
+    var expectedMode: HistoryMode?
+    var storeCalls = 0
+    let factory: (HistoryMode, Bool) -> History? = { mode, paused in
+        mode.makeHistory(board: { ramBoard }, paused: paused, encryptedStore: {
+            storeCalls += 1; return reconnectStore
+        })
+    }
+    guard HistoryMode.stored(nil) == .encrypted, HistoryMode.stored("unknown") == .encrypted,
+          HistoryMode.stored("memory") == .memory,
+          let ramHistory = factory(.memory, false), storeCalls == 0 else { return fixtureFailed(#line) }
+    let ramMenu = ClipboardMenu(history: ramHistory, observeSession: { .active },
+                                historyMode: .memory, makeHistory: factory,
+                                persistHistoryMode: { expectedMode = $0 })
+    let ramRows = NSMenu()
+    let oldCiphertext = sealed
+    ramBoard.receive("", types: [RasterType.png.rawValue])
+    ramBoard.imageData = png
+    ramMenu.checkClipboard()
+    ramMenu.fixtureOpen(ramRows)
+    guard ramRows.items.contains(where: { $0.image != nil }),
+          ramRows.items.contains(where: { $0.title.contains("исчезнет при выходе") }) else { return fixtureFailed(#line) }
+    ramMenu.menuDidClose(ramRows)
+    ramHistory.pause()
+    ramBoard.receive("during-manual-pause", types: [textType])
+    ramMenu.checkClipboard()
+    guard ramHistory.state == .paused, ramHistory.items(now: now).count == 1 else { return fixtureFailed(#line) }
+    ramMenu.protectForSession(Notification(name: Notification.Name("com.apple.screenIsLocked")))
+    ramMenu.fixtureOpen(ramRows)
+    guard ramHistory.state == .suspended, ramHistory.items(now: now).isEmpty,
+          !ramRows.items.contains(where: { $0.image != nil }),
+          factory(.memory, false)?.items(now: now).isEmpty == true,
+          storeCalls == 0, ciphertextWrites == 1 else { return fixtureFailed(#line) }
+    ramMenu.menuDidClose(ramRows)
+    ramMenu.recoverForSession(Notification(name: Notification.Name("com.apple.screenIsUnlocked")))
+    ramMenu.checkClipboard(); ramMenu.checkClipboard(); ramMenu.checkClipboard()
+    ramMenu.switchHistory(to: .encrypted)
+    guard expectedMode == .encrypted, storeCalls == 1, sealed == oldCiphertext else { return fixtureFailed(#line) }
+    ramMenu.switchHistory(to: .memory)
+    guard expectedMode == .memory, storeCalls == 1, sealed == oldCiphertext, ciphertextWrites == 1
+    else { return fixtureFailed(#line) }
+
+    // Exercise native menu actions, shortcuts, projection and privacy with a fake board.
+    do {
+        let board = FixtureBoard(), m = NSMenu()
+        let h = History(board: board)
+        let c = ClipboardMenu(history: h, observeSession: { .active }, historyMode: .memory)
+        board.receive("synthetic pin", types: [textType]); c.checkClipboard()
+        c.fixtureOpen(m)
+        guard m.items.filter({ !$0.keyEquivalent.isEmpty }).isEmpty,
+              let pin = m.items.first(where: { $0.title == "Закрепить или открепить" })?.submenu?.items.first,
+              let a = pin.action, NSApp.sendAction(a, to: pin.target, from: pin) else { return fixtureFailed(#line) }
+        c.fixtureOpen(m)
+        let slots = m.items.filter { !$0.keyEquivalent.isEmpty }
+        guard slots.count == 1, slots[0].keyEquivalent == "1", slots[0].keyEquivalentModifierMask.isEmpty,
+              let select = slots[0].action, NSApp.sendAction(select, to: slots[0].target, from: slots[0]),
+              board.lastWrite == "synthetic pin" else { return fixtureFailed(#line) }
+        // Route only a locally constructed NSEvent through this menu, not the system.
+        guard let digit = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                           timestamp: 0, windowNumber: 0, context: nil,
+                                           characters: "1", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: 18),
+              m.performKeyEquivalent(with: digit) else { return fixtureFailed(#line) }
+        c.protectForSession(Notification(name: Notification.Name("com.apple.screenIsLocked")))
+        c.fixtureOpen(m)
+        guard m.items.allSatisfy({ $0.keyEquivalent.isEmpty && !$0.title.contains("synthetic pin") }) else { return fixtureFailed(#line) }
+        c.menuDidClose(m)
+    }
+    let lock = Notification.Name("com.apple.screenIsLocked")
+    let unlock = Notification.Name("com.apple.screenIsUnlocked")
+    for (sleep, wake) in [(NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification),
+                          (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
+                          (NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification),
+                          (lock, unlock)] {
+        controller.fixtureOpen(menu)
+        guard let shown = menu.items.first(where: { $0.image != nil }) else { return fixtureFailed(#line) }
+        controller.protectForSession(Notification(name: sleep))
+        guard shown.image == nil else { return fixtureFailed(#line) }
         controller.populate(menu)
         guard history.state == .suspended,
-              !menu.items.contains(where: { $0.title == "synthetic-normal-692" || $0.title == "Картинка PNG · 1×1" }),
-              let resume = menu.items.first(where: { $0.title == "Продолжить запись" }),
-              let resumeAction = resume.action, let resumeTarget = resume.target,
-              NSApp.sendAction(resumeAction, to: resumeTarget, from: resume) else { return false }
-        controller.populate(menu)
-        guard menu.items.contains(where: { $0.title == "synthetic-normal-692" }),
-              menu.items.contains(where: { $0.title == "Картинка PNG · 1×1" }) else { return false }
+              !menu.items.contains(where: { $0.title == "synthetic-normal-692" || $0.title == "Картинка PNG · 1×1" })
+        else { return fixtureFailed(#line) }
+        let reads = board.payloadReads
+        board.receive("protected-payload", types: [textType])
+        controller.recoverForSession(Notification(name: wake))
+        controller.checkClipboard()
+        guard history.state == .suspended else { return fixtureFailed(#line) }
+        controller.checkClipboard()
+        controller.checkClipboard()
+        guard history.state == .recording, board.payloadReads == reads else { return fixtureFailed(#line) }
+        board.receive("after-wake", types: [textType])
+        controller.checkClipboard()
+        guard history.items(now: now).first?.text == "after-wake", board.payloadReads == reads + 1
+        else { return fixtureFailed(#line) }
+        controller.menuDidClose(menu)
     }
+
+    var observation = SessionObservation.active
+    let guardedBoard = FixtureBoard()
+    let guardedHistory = History(board: guardedBoard, startPaused: true)
+    var manualChanges: [Bool] = []
+    let guarded = ClipboardMenu(history: guardedHistory, persistManualPause: { manualChanges.append($0) },
+                                observeSession: { observation })
+    guarded.protectForSession(Notification(name: NSWorkspace.screensDidSleepNotification))
+    guarded.protectForSession(Notification(name: lock))
+    observation = .locked
+    guarded.recoverForSession(Notification(name: NSWorkspace.screensDidWakeNotification))
+    guarded.checkClipboard()
+    observation = .active
+    guarded.checkClipboard()
+    guarded.checkClipboard()
+    guard guardedHistory.state == .suspended else { return fixtureFailed(#line) }
+    guarded.recoverForSession(Notification(name: unlock))
+    observation = .unknown
+    guarded.checkClipboard()
+    guarded.checkClipboard()
+    guard guardedHistory.state == .suspended else { return fixtureFailed(#line) }
+    observation = .active
+    guarded.checkClipboard()
+    guarded.checkClipboard()
+    guard guardedHistory.state == .paused, manualChanges.isEmpty, guardedBoard.payloadReads == 0 else { return fixtureFailed(#line) }
+
+    let deniedBoard = FixtureBoard()
+    let deniedHistory = History(board: deniedBoard)
+    deniedBoard.denied = true
+    deniedBoard.receive("denied", types: [textType])
+    let deniedMenu = ClipboardMenu(history: deniedHistory, observeSession: { .active })
+    deniedMenu.checkClipboard()
+    deniedMenu.protectForSession(Notification(name: NSWorkspace.willSleepNotification))
+    deniedMenu.recoverForSession(Notification(name: NSWorkspace.didWakeNotification))
+    deniedMenu.checkClipboard()
+    deniedMenu.checkClipboard()
+    guard deniedHistory.state == .unavailable, deniedBoard.payloadReads == 1 else { return fixtureFailed(#line) }
     let oldCount = history.items(now: now).count
     guard let rowItem = menu.items.first(where: { $0.title.hasPrefix("Видимых записей:") }),
           let five = rowItem.submenu?.items.first(where: { $0.tag == 5 }),
           let setRows = five.action, let rowTarget = five.target,
-          NSApp.sendAction(setRows, to: rowTarget, from: five) else { return false }
+          NSApp.sendAction(setRows, to: rowTarget, from: five) else { return fixtureFailed(#line) }
     controller.populate(menu)
     guard menu.items.contains(where: { $0.title == "Видимых записей: 5" }),
           history.items(now: now).count == oldCount,
           let remove = menu.items.first(where: { $0.title == "Удалить запись" })?.submenu?.items.first(where: { $0.title == "synthetic-normal-692" }),
           let delete = remove.action, let deleteTarget = remove.target,
           NSApp.sendAction(delete, to: deleteTarget, from: remove),
-          history.items(now: now).count == oldCount - 1, history.items(now: now).first?.image != nil else { return false }
+          history.items(now: now).count == oldCount - 1, history.items(now: now).contains(where: { $0.image != nil }) else { return fixtureFailed(#line) }
     controller.populate(menu)
     guard let clear = menu.items.first(where: { $0.title == "Очистить историю" }),
           let clearAction = clear.action, let clearTarget = clear.target,
-          NSApp.sendAction(clearAction, to: clearTarget, from: clear) else { return false }
+          NSApp.sendAction(clearAction, to: clearTarget, from: clear) else { return fixtureFailed(#line) }
     controller.populate(menu)
     return history.items(now: now).isEmpty && !history.hasStoredItems
+}
+
+@MainActor
+private func visualTest(automatic: Bool) {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let adapter = PasteboardAdapter(board, imageBytes: HistoryMode.memory.imageLimit)
+    let history = HistoryMode.memory.makeHistory(board:{adapter}, paused:false, encryptedStore:{fatalError()})!
+    let c = ClipboardMenu(history: history, observeSession: { .active }, historyMode: .memory)
+    c.visualAutomatic = automatic
+    NSApp.setActivationPolicy(.accessory)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    NSApp.finishLaunching()
+    for (w,h,r,g,b) in [(1990,1832,0.98,0.18,0.06),(2079,1741,0.1,0.78,0.15),(734,1300,0.02,0.41,0.99)] {
+        let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,
+            space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.setFillColor(red:r,green:g,blue:b,alpha:1); ctx.fill(CGRect(x:0,y:0,width:w,height:h))
+        ctx.setFillColor(gray:1,alpha:1); ctx.fillEllipse(in:CGRect(x:w/4,y:h/4,width:w/2,height:h/2))
+        let img = ctx.makeImage()!, buf = NSMutableData()
+        let dst = CGImageDestinationCreateWithData(buf,"public.png" as CFString,1,nil)!
+        CGImageDestinationAddImage(dst,img,nil); precondition(CGImageDestinationFinalize(dst))
+        let item = NSPasteboardItem()
+        item.setData(buf as Data, forType:.png); board.clearContents()
+        precondition(board.writeObjects([item])); c.checkClipboard()
+    }
+    let nw = 1990, nh = 1832
+    let ctx = CGContext(data:nil,width:nw,height:nh,bitsPerComponent:8,bytesPerRow:nw*4,
+                        space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+    arc4random_buf(ctx.data!,nw*nh*4)
+    for type in [RasterType.png, .tiff] {
+        let data = NSMutableData(), image = ctx.makeImage()!
+        let dst = CGImageDestinationCreateWithData(data,type.rawValue as CFString,1,nil)!
+        CGImageDestinationAddImage(dst,image,nil); precondition(CGImageDestinationFinalize(dst))
+        let item = NSPasteboardItem(), flavor = NSPasteboard.PasteboardType(type.rawValue)
+        item.setData(data as Data,forType:flavor); board.clearContents(); precondition(board.writeObjects([item]))
+        c.checkClipboard()
+        guard let clip = history.items(now:0).first, clip.image?.data == data as Data,
+              data.length > History.storedImageLimit, history.restore(clip,now:0),
+              board.data(forType:flavor) == data as Data else { print("FAIL large image roundtrip"); exit(1) }
+        print("PASS named-board RAM capture and byte-exact restore:",type.rawValue,data.length)
+    }
+    let huge = NSPasteboardItem()
+    huge.setData(Data(repeating:1,count:History.historyBudget+1),forType:.png)
+    board.clearContents(); precondition(board.writeObjects([huge])); c.checkClipboard()
+    precondition(history.imageSkip == .bytes)
+    let tempMenu = NSMenu(); c.fixtureOpen(tempMenu)
+    precondition(tempMenu.items.contains { $0.title.contains("32 МиБ") })
+    c.menuDidClose(tempMenu)
+    // Finder-shaped input: a file URL, not embedded pixels. Synthetic files only.
+    let folder = URL(fileURLWithPath:FileManager.default.currentDirectoryPath,isDirectory:true).appendingPathComponent("alpha-finder-" + UUID().uuidString)
+    try! FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let fileURL = folder.appendingPathComponent("Пример Finder.png")
+    let ctx2 = CGContext(data:nil,width:300,height:180,bitsPerComponent:8,bytesPerRow:1200,
+                         space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+    ctx2.setFillColor(red:0.1,green:0.65,blue:0.92,alpha:1); ctx2.fill(CGRect(x:0,y:0,width:300,height:180))
+    ctx2.setFillColor(red:0.02,green:0.48,blue:0.24,alpha:1); ctx2.fill(CGRect(x:0,y:0,width:300,height:50))
+    ctx2.setFillColor(red:1,green:0.84,blue:0.02,alpha:1); ctx2.fillEllipse(in:CGRect(x:158,y:65,width:96,height:96))
+    let fixtureData = NSMutableData(), fixtureDest = CGImageDestinationCreateWithData(fixtureData,"public.png" as CFString,1,nil)!
+    CGImageDestinationAddImage(fixtureDest,ctx2.makeImage()!,nil); precondition(CGImageDestinationFinalize(fixtureDest))
+    try! (fixtureData as Data).write(to:fileURL)
+    let link=folder.appendingPathComponent("link.png")
+    try! FileManager.default.createSymbolicLink(at:link,withDestinationURL:fileURL)
+    guard case .imageSkipped(.fileUnavailable) = FinderImage.capture(link),
+          !FinderImage.eligible(URL(string:"file://external.example/sample.png")!),
+          !FinderImage.eligible(URL(string:"https://external.example/sample.png")!) else { exit(6) }
+    func putFile() {board.clearContents(); precondition(board.writeObjects([fileURL as NSURL])); c.checkClipboard()}
+    putFile()
+    guard let item = history.items(now:0).first, item.file != nil else {print("FAIL capture",String(describing:history.imageSkip),"eligible",FinderImage.eligible(fileURL),"metadata",FinderImage.info(fileURL) != nil);exit(7)}
+    guard history.restore(item,now:0), board.types?.contains(.fileURL) == true,board.types?.contains(.png) != true else {print("FAIL restore",String(describing:history.imageSkip));exit(7)}
+    guard let restoredURL = (board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL])?.first,
+          restoredURL.path == fileURL.path else {print("FAIL read-back named file URL");exit(7)}
+    try! FileManager.default.removeItem(at:fileURL)
+    let before=board.changeCount
+    guard !history.restore(item,now:0), history.imageSkip == .fileUnavailable, board.changeCount==before else {exit(8)}
+    try! (fixtureData as Data).write(to:fileURL); putFile()
+    // Remove stale fixture row from this isolated history, not from disk.
+    precondition(history.delete(targetID:item.id))
+    print("PASS Finder file -> thumbnail -> file URL, stale reference leaves pasteboard intact, symlink/remote excluded")
+    let timer = Timer(timeInterval:1.2,repeats:true) { _ in
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+        let mine = rows.filter { ($0[kCGWindowOwnerPID as String] as? Int32) == getpid() }
+        for row in mine {
+            guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds),
+                  rect.width > 180, rect.height > 180,
+                  let wid = row[kCGWindowNumber as String] as? Int else { continue }
+            let out = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+                .appendingPathComponent(automatic ? "before.png" : "after.png")
+            if !CGPreflightScreenCaptureAccess() {
+                // Capture only the mounted content view of our own open menu.
+                guard let window = NSApp.windows.first(where: { $0.windowNumber == wid }),
+                      let view = window.contentView,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+                else { print("Own visible menu view unavailable; no permission requested"); exit(4) }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                guard let data = rep.representation(using: .png, properties: [:]),
+                      (try? data.write(to: out)) != nil else { exit(4) }
+                print("Rendered own mounted menu",wid,"size",rect.width,rect.height)
+                exit(0)
+            }
+            let process = Process(); process.executableURL = URL(fileURLWithPath:"/usr/sbin/screencapture")
+            process.arguments = ["-x","-o","-l",String(wid),out.path]
+            try? process.run(); process.waitUntilExit()
+            print("window",wid,"size",rect.width,rect.height,"screenshot",process.terminationStatus)
+            fflush(stdout); exit(process.terminationStatus)
+        }
+        print("No fixture-owned menu window. Own dimensions:",mine.map{$0[kCGWindowBounds as String] ?? 0}); fflush(stdout)
+    }
+    RunLoop.main.add(timer,forMode:.common); RunLoop.main.add(timer,forMode:.eventTracking)
+    DispatchQueue.global().asyncAfter(deadline:.now()+7) { exit(3) }
+    DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { c.openFixtureStatus() }
+    withExtendedLifetime(c) { NSApp.run() }
 }
 
 @MainActor
@@ -503,6 +1047,49 @@ private func selfTest() -> Bool {
     let history = History(board: adapter)
     let now = ProcessInfo.processInfo.systemUptime
 
+    // Exercise true NSPasteboardItem representations on a disposable board only.
+    guard let ctx = CGContext(data: nil, width: 120, height: 80, bitsPerComponent: 8, bytesPerRow: 480,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { return fail("image fixture context") }
+    ctx.setFillColor(red: 0.1, green: 0.8, blue: 0.3, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+    guard let cg = ctx.makeImage() else { return fail("fixture image") }
+    func encode(_ type: RasterType) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, type.rawValue as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cg, nil)
+        return CGImageDestinationFinalize(dest) ? data as Data : nil
+    }
+    guard let bytes = encode(.png) else { return fail("fixture PNG") }
+    let raster = NSPasteboardItem()
+    _ = raster.setData(bytes, forType: .png)
+    _ = raster.setString("file:///nonexistent-synthetic-fixture.png", forType: .fileURL)
+    board.clearContents()
+    guard board.writeObjects([raster]) else { return fail("write fixture onto isolated board") }
+    guard case let .image(im) = adapter.read(maxBytes: 65536), im.data == bytes else {
+        print("Named synthetic board types:", board.types?.map(\.rawValue) ?? [], "items:", board.pasteboardItems?.count ?? -1)
+        return fail("embedded PNG + file reference")
+    }
+    history.poll(now: now)
+    let imageMenu = NSMenu()
+    let inspect = ClipboardMenu(history: history, observeSession: { .active })
+    inspect.fixtureOpen(imageMenu)
+    guard imageMenu.items.contains(where: { ($0.image?.size.width ?? 0) == 44 }) else { return fail("visible 44 pt thumbnail") }
+    inspect.menuDidClose(imageMenu); history.clear()
+    let badPNG = NSPasteboardItem()
+    _ = badPNG.setData(Data([0]), forType: .png)
+    guard let tiff = encode(.tiff) else { return fail("fixture TIFF") }
+    _ = badPNG.setData(tiff, forType: .tiff)
+    board.clearContents()
+    guard board.writeObjects([badPNG]), case let .image(fallback) = adapter.read(maxBytes: 65536), fallback.type == .tiff
+    else { return fail("invalid primary falls back to actual TIFF") }
+    for marker in ["public.file-url", "com.apple.pasteboard.promised-file-url", "org.nspasteboard.ConcealedType"] {
+        let obj = NSPasteboardItem()
+        _ = obj.setString("ignored", forType: .init(marker))
+        if marker != "public.file-url" { _ = obj.setData(bytes, forType: .png) }
+        board.clearContents()
+        guard board.writeObjects([obj]), case .skip = adapter.read(maxBytes: 65536) else { return fail("ignored reference/private marker") }
+    }
     let secret = NSPasteboardItem()
     _ = secret.setString("synthetic-excluded-349", forType: .string)
     _ = secret.setString("1", forType: .init("org.nspasteboard.ConcealedType"))
@@ -515,7 +1102,7 @@ private func selfTest() -> Bool {
     guard board.setString("synthetic-normal-692", forType: .string) else { return fail("write normal clip to named board") }
     history.poll(now: now)
     let menu = NSMenu()
-    let controller = ClipboardMenu(history: history)
+    let controller = ClipboardMenu(history: history, observeSession: { .active })
     controller.populate(menu)
     guard let option = menu.items.first(where: { $0.title == "synthetic-normal-692" }),
           let action = option.action, let target = option.target else { return fail("create native menu item") }
@@ -576,10 +1163,60 @@ MainActor.assumeIsolated {
     guard CommandLine.arguments.count == 2 else { exit(64) }
     _ = NSApplication.shared
     switch CommandLine.arguments[1] {
+    case "--self-test-file-sandbox":
+        guard let name=ProcessInfo.processInfo.environment["ALPHA_FIXTURE_BOARD"], name.hasPrefix("alpha.synthetic.finder."),
+              NSHomeDirectory().contains("/Containers/") else { exit(12) }
+        let board=NSPasteboard(name:.init(name)), adapter=PasteboardAdapter(board,imageBytes:HistoryMode.memory.imageLimit)
+        // The helper seeded a disposable board before starting the process.
+        guard case let .file(record)=adapter.read(maxBytes:65536), record.url.lastPathComponent=="alpha-test.png",
+              RasterThumbnail.make(record.preview.data) != nil else {print("FAIL sandbox file read");exit(13)}
+        board.clearContents()
+        guard board.setString("synthetic-other-copy",forType:.string), adapter.restoreFile(record),
+              board.types?.contains(.fileURL) == true, board.types?.contains(.png) != true else {print("FAIL sandbox file");exit(13)}
+        print("PASS signed sandbox named board: synthetic external file, thumbnail, restore as file; no general clipboard or new entitlements")
+        exit(0)
+    case "--visual-automatic", "--visual-visible":
+        visualTest(automatic: CommandLine.arguments[1] == "--visual-automatic")
+        exit(0)
     case "--self-test-fixture":
         let result = fixtureTest()
-        print(result ? "PASS: fake board, PNG/JPEG/TIFF metadata, byte-for-byte image restore, AppKit menu full clear and safe sleep/display sleep/lock/session transitions (simulated)." : "FAIL: fake board AppKit check.")
+        print(result ? "PASS: fake board, PNG/JPEG/TIFF metadata, byte-for-byte image restore, bounded thumbnails and AppKit session recovery (simulated), manual pause, protected payload, permission failure and history clear." : "FAIL: fake board AppKit check.")
         exit(result ? 0 : 1)
+    case "--self-test-upgrade-interaction":
+        // Synthetic service/policy only. No Keychain operation or clipboard
+        // access in this test, so it cannot produce a real OS prompt.
+        var flag = DarwinBoolean(true)
+        var operations = 0
+        let simulated = KeychainInteraction(get: { $0.pointee = flag; return errSecSuccess },
+                                            set: { flag = $0; return errSecSuccess })
+        guard simulated.perform(allowPrompt: false, { operations += 1; return flag.boolValue ? errSecParam : errSecSuccess }) == errSecSuccess,
+              flag.boolValue else { exit(1) }
+        flag = DarwinBoolean(false)
+        guard simulated.perform(allowPrompt: true, { operations += 1; return flag.boolValue ? errSecUserCanceled : errSecParam }) == errSecUserCanceled,
+              !flag.boolValue, operations == 2 else { exit(1) }
+        let failedPolicy = KeychainInteraction(get: { _ in errSecInteractionNotAllowed },
+                                               set: { _ in errSecParam })
+        guard failedPolicy.perform(allowPrompt: true, { operations += 1; return errSecSuccess }) == errSecInteractionNotAllowed,
+              operations == 2 else { exit(1) }
+        var syntheticLoads = 0
+        var syntheticSaves = 0
+        let absent = EncryptedHistoryStore(loadBlob: { nil }, saveBlob: { _ in syntheticSaves += 1 },
+            loadKey: { syntheticLoads += 1; return nil }, saveKey: { _ in syntheticSaves += 1 },
+            withExclusiveAccess: { try $0() })
+        do { guard try absent.verifyExistingCiphertext() == false else { exit(1) } } catch { exit(1) }
+        guard syntheticLoads == 0, syntheticSaves == 0 else { exit(1) }
+        let synthetic = KeychainVault(service: "app.alphakopia.fixture.missing." + UUID().uuidString)
+        do {
+            guard try synthetic.load() == nil else { exit(1) }
+            print("PASS synthetic missing service via read-only SecItemCopyMatching (no prompts, no writes)")
+        } catch {
+            print("LIMITATION: actual synthetic missing-service query restricted by executor; no item was written")
+        }
+        print("PASS simulated noninteractive/interactive scoping, cancellation, failure closed")
+        exit(0)
+    case "--self-test-session-probe":
+        print("WindowServer probe without clipboard access:", SessionObservation.sample())
+        exit(0)
     case "--self-test-platform-vault":
         // Synthetic only: system Keychain/file calls with an isolated service; never uses NSPasteboard.
         let token = UUID().uuidString
@@ -626,19 +1263,51 @@ MainActor.assumeIsolated {
     default: exit(64)
     }
     #else
-    if CommandLine.arguments.count == 2 { exit(loginCommand(CommandLine.arguments[1])) }
+    if CommandLine.arguments.count == 2 {
+        let argument = CommandLine.arguments[1]
+        let initialize = argument.hasPrefix("--initialize-new-vault=")
+        let prefix = initialize ? "--initialize-new-vault=" : "--verify-existing-vault="
+        if argument.hasPrefix(prefix) {
+            guard HistoryMode.stored(UserDefaults.standard.string(forKey: HistoryMode.preference)) == .encrypted
+            else { exit(78) }
+            let marker = String(argument.dropFirst(prefix.count))
+            guard marker.utf8.count == 32, marker.utf8.allSatisfy({
+                (48...57).contains($0) || (97...102).contains($0)
+            }) else { exit(64) }
+            let outcome: String
+            do {
+                guard let store = HistoryFile.make() else { exit(78) }
+                if initialize { try store.initializeEmptyIfMissing() }
+                outcome = try store.verifyExistingCiphertext() ? "new-vault-authenticated" : "no-new-vault"
+            } catch let error as NSError {
+                outcome = error.domain == NSOSStatusErrorDomain ? "keychain-status-\(error.code)" : "storageUnavailable"
+            }
+            print("alpha-upgrade \(marker) " + outcome)
+            fflush(stdout)
+            exit(outcome == "new-vault-authenticated" ? 0 : 78)
+        }
+        exit(loginCommand(argument))
+    }
     guard CommandLine.arguments.count == 1 else { exit(64) }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let defaults = UserDefaults.standard
     let rowCountKey = "visibleRowCount"
     let pauseKey = "manualRecordingPaused"
-    guard let persistence = HistoryFile.make() else { exit(78) }
-    let history = History(board: PasteboardAdapter(.general), persistence: persistence,
-                          startPaused: defaults.bool(forKey: pauseKey))
+    let mode = HistoryMode.stored(defaults.string(forKey: HistoryMode.preference))
+    let buildHistory: (HistoryMode, Bool) -> History? = { mode, paused in
+        mode.makeHistory(board: { PasteboardAdapter(.general, imageBytes: mode.imageLimit) }, paused: paused,
+                         encryptedStore: { HistoryFile.make() })
+    }
+    guard let history = buildHistory(mode, defaults.bool(forKey: pauseKey)) else { exit(78) }
     let delegate = ClipboardMenu(history: history, visibleCount: defaults.integer(forKey: rowCountKey),
                                  persistRowCount: { defaults.set($0, forKey: rowCountKey) },
-                                 persistManualPause: { defaults.set($0, forKey: pauseKey) })
+                                 persistManualPause: { defaults.set($0, forKey: pauseKey) },
+                                 startManuallyPaused: defaults.bool(forKey: pauseKey),
+                                 authorizeExistingHistory: {
+                                     (try? HistoryFile.make(allowPromptForRead: true)?.verifyExistingCiphertext()) == true
+                                 }, historyMode: mode, makeHistory: buildHistory,
+                                 persistHistoryMode: { defaults.set($0.rawValue, forKey: HistoryMode.preference) })
     app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }
     #endif

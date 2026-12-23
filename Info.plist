@@ -1,13 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleExecutable</key><string>AlphaClipboard</string>
-  <key>CFBundleIdentifier</key><string>app.alphakopia.macos</string>
-  <key>CFBundleName</key><string>AlphaClipboard</string>
-  <key>CFBundleDisplayName</key><string>Альфа-Копия</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.6.0</string>
-  <key>CFBundleVersion</key><string>6</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>LSUIElement</key><true/>
-</dict></plist>
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Альфа-Копия</string>
+	<key>CFBundleExecutable</key>
+	<string>AlphaClipboard</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.alphakopia.macos</string>
+	<key>CFBundleName</key>
+	<string>AlphaClipboard</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.6.7</string>
+	<key>CFBundleVersion</key>
+	<string>13</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

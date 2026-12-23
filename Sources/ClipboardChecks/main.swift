@@ -197,4 +197,52 @@ do {
 } catch {
     fatalError("FAIL: benign competing writer fixture")
 }
+do {
+    var blob: Data?, key: Data?
+    func store() -> EncryptedHistoryStore {
+        .init(loadBlob: { blob }, saveBlob: { blob = $0 }, loadKey: { key }, saveKey: { key = $0 }, withExclusiveAccess: { try $0() })
+    }
+    let b = Fake(), h = History(board: b, limit: 6, persistence: store())
+    for i in 1...6 { b.receive(.text("pin-\(i)")); h.poll(now: 0) }
+    let entries = h.items(now: 0)
+    for clip in entries.prefix(5) { expect(h.togglePin(clip.id, now: 0), "pin slot") }
+    expect(!h.togglePin(entries[5].id, now: 0), "cannot evict a pin to make room for a sixth")
+    for i in 7...29 { b.receive(.text("new-\(i)")); h.poll(now: 0) }
+    b.receive(.text("pin-4")); h.poll(now: 0)
+    let labels = ["pin-6","pin-5","pin-4","pin-3","pin-2"]
+    expect(h.pins(now: 0).compactMap(\.text) == labels, "order survives ordinary churn and recopy")
+    h.suspend()
+    expect(h.pins(now: 0).isEmpty && !h.togglePin(entries[0].id, now: 0), "locked pins inaccessible")
+    let reopened = History(board: b, persistence: store())
+    expect(reopened.pins(now: 0).compactMap(\.text) == labels, "encrypted reopen restores pins")
+    let chosen = reopened.pins(now: 0)[2]
+    expect(reopened.restore(chosen, now: 0) && b.writes.last == "pin-4", "slot 3 restores its clip")
+    expect(reopened.togglePin(chosen.id, now: 0), "unpin")
+    expect(reopened.pins(now: 0).count == 4 && reopened.items(now: 0).contains(chosen), "unpin does not delete history")
+    expect(reopened.delete(targetID: reopened.pins(now: 0)[0].id) && reopened.pins(now: 0).count == 3, "delete compacts pins")
+    reopened.clear()
+    expect(History(board: b, persistence: store()).pins(now: 0).isEmpty, "clear also removes stored pins")
+    let ram = History(board: b)
+    b.receive(.image(firstImage)); ram.poll(now: 0)
+    expect(ram.togglePin(ram.items(now: 0)[0].id, now: 0), "RAM image can be pinned")
+    ram.invalidate()
+    expect(ram.pins(now: 0).isEmpty && History(board: b).items(now: 0).isEmpty, "RAM pins cleared on quit")
+}
+do {
+    let board = Fake()
+    let h = History(board: board, maxImageBytes: 8, maxTotalBytes: 10)
+    board.receive(.image(firstImage)); h.poll(now: 0)
+    expect(h.togglePin(h.items(now:0)[0].id,now:0),"reserve image pin bytes")
+    board.receive(.image(secondImage)); h.poll(now: 0)
+    expect(h.imageSkip == .pinnedBudget && h.items(now:0).count == 1, "skip due to pins explained")
+    board.receive(.imageSkipped(.formatOrDimensions)); h.poll(now: 0)
+    expect(h.imageSkip == .formatOrDimensions, "format error available without content")
+    board.receive(.skip); h.poll(now:0)
+    expect(h.imageSkip == .formatOrDimensions, "protected item never discloses a reason or contents")
+    board.receive(.text("ok")); h.poll(now:0)
+    expect(h.imageSkip == nil, "successful capture clears warning")
+    board.receive(.imageSkipped(.bytes)); h.poll(now:0)
+    h.clear()
+    expect(h.imageSkip == nil, "explicit clear also clears warning")
+}
 print("ClipboardChecks: \(passes) checks passed (fake board).")

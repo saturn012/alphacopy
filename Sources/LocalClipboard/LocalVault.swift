@@ -3,14 +3,42 @@ import Foundation
 import Security
 import ClipboardCore
 
+// Keychain UI is a process-wide flag: scope it to just one synchronous
+// operation and restore the previous policy even on authorization failure.
+struct KeychainInteraction {
+    var get: (UnsafeMutablePointer<DarwinBoolean>) -> OSStatus
+    var set: (DarwinBoolean) -> OSStatus
+
+    static var system: Self {
+        Self(get: SecKeychainGetUserInteractionAllowed, set: { SecKeychainSetUserInteractionAllowed($0.boolValue) })
+    }
+
+    func perform(allowPrompt: Bool, _ operation: () -> OSStatus) -> OSStatus {
+        var previous = DarwinBoolean(false)
+        let before = get(&previous)
+        guard before == errSecSuccess else { return before }
+        let changed = set(DarwinBoolean(allowPrompt))
+        guard changed == errSecSuccess else { return changed }
+        defer {
+            // If cleanup fails in an interactive one-shot, exit without ever
+            // entering normal recording mode under a permissive policy.
+            if set(previous) != errSecSuccess && allowPrompt { exit(78) }
+        }
+        return operation()
+    }
+}
+
 /// The login keychain is OS managed. Do not silently use a duplicate key or a
 /// user defaults / filesystem fallback if the item's access has changed.
 struct KeychainVault {
     let service: String
+    var account = "aes-gcm-v1"
+    var allowPromptForRead = false
+    var interaction = KeychainInteraction.system
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
-         kSecAttrAccount as String: "aes-gcm-v1",
+         kSecAttrAccount as String: account,
          kSecUseDataProtectionKeychain as String: false]
     }
     func load() throws -> Data? {
@@ -19,7 +47,7 @@ struct KeychainVault {
         request[kSecReturnData as String] = true
 
         var item: CFTypeRef?
-        let status = withoutPrompts { SecItemCopyMatching(request as CFDictionary, &item) }
+        let status = interaction.perform(allowPrompt: allowPromptForRead) { SecItemCopyMatching(request as CFDictionary, &item) }
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
         guard let bytes = item as? Data, bytes.count == 32 else { throw VaultFailure.invalidKey }
@@ -28,27 +56,15 @@ struct KeychainVault {
     #if DEBUG
     func removeTestItem() {
         guard service.contains(".vault-check.") else { return }
-        _ = withoutPrompts { SecItemDelete(query as CFDictionary) }
+        _ = interaction.perform(allowPrompt: false) { SecItemDelete(query as CFDictionary) }
     }
     #endif
-
-    // File-based (login) keychain for local ad-hoc builds; ignore access requiring user
-    // authentication rather than broadening the item's ACL or secretly using another vault.
-    private func withoutPrompts(_ operation: () -> OSStatus) -> OSStatus {
-        var wasAllowed = DarwinBoolean(true)
-        let before = SecKeychainGetUserInteractionAllowed(&wasAllowed)
-        guard before == errSecSuccess else { return before }
-        let status = SecKeychainSetUserInteractionAllowed(false)
-        guard status == errSecSuccess else { return status }
-        defer { _ = SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
-        return operation()
-    }
 
     func save(_ bytes: Data) throws {
         guard bytes.count == 32 else { throw VaultFailure.invalidKey }
         var attributes = query
         attributes[kSecValueData as String] = bytes
-        let status = withoutPrompts { SecItemAdd(attributes as CFDictionary, nil) }
+        let status = interaction.perform(allowPrompt: false) { SecItemAdd(attributes as CFDictionary, nil) }
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
 }
@@ -80,16 +96,19 @@ struct HistoryFile {
         try ciphertext.write(to: url, options: .atomic)
     }
 
-    static func make() -> EncryptedHistoryStore? {
+    static func make(allowPromptForRead: Bool = false) -> EncryptedHistoryStore? {
         guard let id = Bundle.main.bundleIdentifier,
               let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let file = Self(url: appSupport.appendingPathComponent("AlphaKopia", isDirectory: true)
-            .appendingPathComponent("history.v1.aesgcm"))
-        let vault = KeychainVault(service: id + ".encrypted-clipboard-history")
+        let file = Self(url: appSupport.appendingPathComponent("AlphaKopia-Local061", isDirectory: true)
+            .appendingPathComponent("history.local-061.v1.aesgcm"))
+        let vault = KeychainVault(service: id + ".encrypted-clipboard-history.local-061", account: "aes-gcm-local-061-v1", allowPromptForRead: allowPromptForRead)
         let lock = ExclusiveVaultLock(directory: file.url.deletingLastPathComponent())
-        return EncryptedHistoryStore(loadBlob: file.load, saveBlob: file.save, loadKey: vault.load, saveKey: vault.save,
+        return EncryptedHistoryStore(loadBlob: file.load,
+                                     saveBlob: allowPromptForRead ? { _ in throw VaultFailure.io } : file.save, loadKey: vault.load, saveKey: allowPromptForRead ? { _ in
+                                         throw VaultFailure.io
+                                     } : vault.save,
                                      withExclusiveAccess: lock.withLock)
     }
 }
